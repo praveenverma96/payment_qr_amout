@@ -1,45 +1,25 @@
-"""
-Auto-install dependencies if missing.
-Will force PySimpleGUI==4.60.3 for compatibility.
-"""
-
-import sys
-import subprocess
-
-# List of required libraries with versions
-REQUIRED = {
-    "PySimpleGUI": "4.60.3",     # force this version
-    "qrcode": None,              # latest is fine
-    "pillow": None,
-    "opencv-python": None,
-}
-
-def ensure_installed():
-    import importlib
-    for pkg, version in REQUIRED.items():
-        try:
-            importlib.import_module(pkg.lower() if pkg != "PySimpleGUI" else pkg)
-        except ImportError:
-            print(f"[INFO] Installing missing package: {pkg} {version or ''}")
-            cmd = [sys.executable, "-m", "pip", "install"]
-            if version:
-                cmd.append(f"{pkg}=={version}")
-            else:
-                cmd.append(pkg)
-            subprocess.check_call(cmd)
-
-# Ensure all required libs are installed
-ensure_installed()
-
-# Now safe to import
+import os, sys
 import io
-import os
-import time
 import traceback
-import cv2
-import qrcode
-from PIL import Image
-import PySimpleGUI as sg
+import threading
+from tkinter import *
+from tkinter import ttk, filedialog, messagebox
+
+try:
+    from PIL import Image, ImageTk
+except (ImportError, ModuleNotFoundError):
+    os.system(f"{sys.executable} -m pip install pillow")
+    from PIL import Image, ImageTk
+try:
+    import cv2
+except (ImportError, ModuleNotFoundError):
+    os.system(f"{sys.executable} -m pip install opencv-python")
+    import cv2
+try:
+    import qrcode
+except (ImportError, ModuleNotFoundError):
+    os.system(f"{sys.executable} -m pip install qrcode[pil]")
+    import qrcode
 
 # ---------- Config ----------
 ECC_MAP = {
@@ -51,17 +31,14 @@ ECC_MAP = {
 DEFAULT_ECC = "M (15%)"
 
 # ---------- Helpers ----------
-def pil_to_png_bytes(pil_img: Image.Image) -> bytes:
+def pil_to_png_bytes(pil_img):
     bio = io.BytesIO()
     pil_img.save(bio, format="PNG")
     return bio.getvalue()
 
-def make_qr_image(text: str, ecc_label: str, box_size: int, border: int) -> Image.Image:
-    if text is None:
-        text = ""
-    if not isinstance(text, str):
-        text = str(text)
-
+def make_qr_image(text, ecc_label, box_size, border):
+    if text is None: text = ""
+    if not isinstance(text, str): text = str(text)
     ecc_val = ECC_MAP.get(ecc_label, ECC_MAP[DEFAULT_ECC])
     qr = qrcode.QRCode(
         version=None,
@@ -73,7 +50,7 @@ def make_qr_image(text: str, ecc_label: str, box_size: int, border: int) -> Imag
     qr.make(fit=True)
     return qr.make_image(fill_color="black", back_color="white").convert("RGB")
 
-def decode_qr_from_path(path: str):
+def decode_qr_from_path(path):
     if not path or not os.path.exists(path):
         return None
     img = cv2.imread(path)
@@ -84,188 +61,202 @@ def decode_qr_from_path(path: str):
     return data if data else None
 
 # ---------- GUI ----------
-sg.theme("SystemDefault")
-
-controls_col = [
-    [sg.Text("Text to encode:")],
-    [sg.Multiline(key="-TEXT-", size=(50, 8))],
-    [
-        sg.Text("Error correction:"),
-        sg.Combo(list(ECC_MAP.keys()), default_value=DEFAULT_ECC, key="-ECC-", readonly=True, size=(12, 1)),
-        sg.Text("Box size:"),
-        sg.Spin(values=[i for i in range(2, 31)], initial_value=8, key="-BOX-", size=(5, 1)),
-        sg.Text("Border:"),
-        sg.Spin(values=[i for i in range(1, 11)], initial_value=4, key="-BORDER-", size=(5, 1)),
-    ],
-    [
-        sg.Button("Generate QR", key="-GEN-"),
-        sg.Button("Save QR…", key="-SAVE-", disabled=True),
-        sg.Button("Clear", key="-CLEAR-"),
-    ],
-    [sg.HorizontalSeparator()],
-    [
-        sg.Button("Open QR Image…", key="-OPEN-"),
-        sg.Button("Decode from Camera", key="-CAM-"),
-        sg.Button("Copy Decoded", key="-COPY-"),
-    ],
-    [sg.Text("Decoded / Current text:")],
-    [sg.Multiline(key="-DECODED-", size=(50, 6))],
-]
-
-preview_col = [
-    [sg.Text("QR Preview:")],
-    [sg.Image(key="-IMG-", size=(320, 320), background_color="white")],
-]
-
-layout = [
-    [sg.Column(controls_col), sg.VSeparator(), sg.Column(preview_col)]
-]
-
-window = sg.Window("Text ↔ QR (PySimpleGUI) — with Camera", layout, finalize=True, resizable=True)
+root = Tk()
+root.title("Text ↔ QR (Tkinter) — with Camera")
+root.geometry("900x500")
 
 qr_png_bytes = None
+cam_running = False
+cap = None
 
-# ---------- Event Loop ----------
-while True:
-    event, values = window.read()
-    if event == sg.WINDOW_CLOSED:
-        break
+# ---------- Layout ----------
+# Left controls
+frame_controls = Frame(root)
+frame_controls.pack(side=LEFT, padx=10, pady=10, fill=Y)
 
-    # Generate QR
-    if event == "-GEN-":
+Label(frame_controls, text="Text to encode:").pack(anchor=W)
+text_input = Text(frame_controls, height=8, width=50)
+text_input.pack()
+
+# QR options
+frame_opts = Frame(frame_controls)
+frame_opts.pack(pady=5, fill=X)
+
+Label(frame_opts, text="Error correction:").grid(row=0, column=0)
+ecc_combo = ttk.Combobox(frame_opts, values=list(ECC_MAP.keys()), state="readonly")
+ecc_combo.set(DEFAULT_ECC)
+ecc_combo.grid(row=0, column=1, padx=5)
+
+Label(frame_opts, text="Box size:").grid(row=0, column=2)
+box_spin = Spinbox(frame_opts, from_=2, to=30, width=5)
+box_spin.delete(0, END)
+box_spin.insert(0, "8")
+box_spin.grid(row=0, column=3, padx=5)
+
+Label(frame_opts, text="Border:").grid(row=0, column=4)
+border_spin = Spinbox(frame_opts, from_=1, to=10, width=5)
+border_spin.delete(0, END)
+border_spin.insert(0, "4")
+border_spin.grid(row=0, column=5, padx=5)
+
+# Buttons
+frame_buttons = Frame(frame_controls)
+frame_buttons.pack(pady=5, fill=X)
+
+def generate_qr():
+    global qr_png_bytes
+    try:
+        text = text_input.get("1.0", END).strip()
+        if not text:
+            messagebox.showwarning("No text", "Please enter some text to encode.")
+            return
+        ecc = ecc_combo.get()
+        box = int(box_spin.get())
+        border = int(border_spin.get())
+        img = make_qr_image(text, ecc, box, border)
+        qr_png_bytes = pil_to_png_bytes(img)
+        img_preview = ImageTk.PhotoImage(img.resize((320,320)))
+        img_label.configure(image=img_preview)
+        img_label.image = img_preview
+        save_btn.config(state=NORMAL)
+        decoded_text.delete("1.0", END)
+        decoded_text.insert(END, text)
+    except Exception:
+        messagebox.showerror("Error", traceback.format_exc())
+
+def save_qr():
+    if not qr_png_bytes:
+        messagebox.showinfo("Nothing to save", "Generate a QR first.")
+        return
+    path = filedialog.asksaveasfilename(defaultextension=".png", filetypes=[("PNG Image","*.png")])
+    if path:
         try:
-            text = values.get("-TEXT-", "").strip()
-            if not text:
-                sg.popup("Please enter some text to encode.", title="No text")
-                continue
-
-            ecc_label = values.get("-ECC-") or DEFAULT_ECC
-            box = int(values.get("-BOX-", 8))
-            border = int(values.get("-BORDER-", 4))
-
-            img = make_qr_image(text, ecc_label, box, border)
-            qr_png_bytes = pil_to_png_bytes(img)
-            window["-IMG-"].update(data=qr_png_bytes)
-            window["-SAVE-"].update(disabled=False)
-            window["-DECODED-"].update(text)
+            with open(path, "wb") as f:
+                f.write(qr_png_bytes)
+            messagebox.showinfo("Saved", f"Saved:\n{path}")
         except Exception:
-            sg.popup_error("Failed to generate QR:\n" + traceback.format_exc())
+            messagebox.showerror("Error", traceback.format_exc())
 
-    # Save generated QR
-    elif event == "-SAVE-":
-        if not qr_png_bytes:
-            sg.popup("Generate a QR first.", title="Nothing to save")
-            continue
-        path = sg.popup_get_file(
-            "Save QR code as…",
-            save_as=True,
-            default_extension=".png",
-            file_types=(("PNG Image", "*.png"),),
-            no_window=True,
-        )
-        if path:
-            try:
-                with open(path, "wb") as f:
-                    f.write(qr_png_bytes)
-                sg.popup(f"Saved:\n{path}", title="Saved")
-            except Exception:
-                sg.popup_error("Failed to save:\n" + traceback.format_exc())
+def clear_all():
+    text_input.delete("1.0", END)
+    decoded_text.delete("1.0", END)
+    img_label.configure(image="")
+    save_btn.config(state=DISABLED)
 
-    # Open existing QR image
-    elif event == "-OPEN-":
-        path = sg.popup_get_file(
-            "Open a QR image to decode…",
-            file_types=(("Images", "*.png;*.jpg;*.jpeg;*.bmp;*.webp"),),
-            no_window=True,
-        )
-        if path:
-            decoded = decode_qr_from_path(path)
-            if decoded:
-                window["-DECODED-"].update(decoded)
-                window["-TEXT-"].update(decoded)
-            else:
-                sg.popup("No QR detected.", title="Decode")
-            try:
-                with Image.open(path) as im:
-                    im = im.convert("RGB")
-                    im.thumbnail((512, 512))
-                    window["-IMG-"].update(data=pil_to_png_bytes(im))
-                    window["-SAVE-"].update(disabled=True)
-            except Exception:
-                pass
-
-    # Copy decoded text
-    elif event == "-COPY-":
-        text = values.get("-DECODED-", "")
-        if not text.strip():
-            sg.popup("Nothing to copy.")
+def open_qr_image():
+    path = filedialog.askopenfilename(filetypes=[("Images","*.png;*.jpg;*.jpeg;*.bmp;*.webp")])
+    if path:
+        decoded = decode_qr_from_path(path)
+        if decoded:
+            decoded_text.delete("1.0", END)
+            decoded_text.insert(END, decoded)
+            text_input.delete("1.0", END)
+            text_input.insert(END, decoded)
         else:
-            sg.clipboard_set(text)
-            sg.popup("Copied to clipboard.", auto_close=True, auto_close_duration=1)
+            messagebox.showinfo("Decode", "No QR detected.")
+        try:
+            img = Image.open(path).convert("RGB")
+            img.thumbnail((512,512))
+            img_preview = ImageTk.PhotoImage(img)
+            img_label.configure(image=img_preview)
+            img_label.image = img_preview
+            save_btn.config(state=DISABLED)
+        except:
+            pass
 
-    # Clear fields
-    elif event == "-CLEAR-":
-        window["-TEXT-"].update("")
-        window["-DECODED-"].update("")
-        window["-IMG-"].update(data=None)
-        window["-SAVE-"].update(disabled=True)
-        qr_png_bytes = None
+def copy_decoded():
+    text = decoded_text.get("1.0", END).strip()
+    if not text:
+        messagebox.showinfo("Nothing to copy", "Nothing to copy.")
+        return
+    root.clipboard_clear()
+    root.clipboard_append(text)
+    messagebox.showinfo("Copied", "Copied to clipboard.")
 
-    # Camera decode
-    elif event == "-CAM-":
-        cam_layout = [
-            [sg.Text("Camera QR Decoder - Press Close to stop")],
-            [sg.Image(filename="", key="-CAM_IMG-")],
-            [sg.Text("Decoded:"), sg.Input(key="-CAM_DECODED-", size=(50, 1)), sg.Button("Copy", key="-CAM_COPY-")],
-            [sg.Text("Camera index:"), sg.InputText("0", key="-CAM_INDEX-", size=(6,1)),
-             sg.Button("Start", key="-CAM_START-"), sg.Button("Close", key="-CAM_CLOSE-")],
-        ]
-        cam_window = sg.Window("Camera QR Decoder", cam_layout, location=(100, 100), finalize=True)
+gen_btn = Button(frame_buttons, text="Generate QR", command=generate_qr)
+gen_btn.pack(side=LEFT, padx=2)
+save_btn = Button(frame_buttons, text="Save QR…", command=save_qr, state=DISABLED)
+save_btn.pack(side=LEFT, padx=2)
+clear_btn = Button(frame_buttons, text="Clear", command=clear_all)
+clear_btn.pack(side=LEFT, padx=2)
+open_btn = Button(frame_buttons, text="Open QR Image…", command=open_qr_image)
+open_btn.pack(side=LEFT, padx=2)
+copy_btn = Button(frame_buttons, text="Copy Decoded", command=copy_decoded)
+copy_btn.pack(side=LEFT, padx=2)
 
-        cap = None
-        camera_running = False
+Label(frame_controls, text="Decoded / Current text:").pack(anchor=W, pady=(5,0))
+decoded_text = Text(frame_controls, height=6, width=50)
+decoded_text.pack()
 
-        while True:
-            cam_event, cam_vals = cam_window.read(timeout=20)
-            if cam_event in (None, "-CAM_CLOSE-"):
-                break
+# Right: QR Preview
+frame_preview = Frame(root)
+frame_preview.pack(side=RIGHT, padx=10, pady=10, fill=BOTH, expand=True)
+Label(frame_preview, text="QR Preview:").pack()
+img_label = Label(frame_preview, bg="white", width=320, height=320)
+img_label.pack(pady=5)
 
-            if cam_event == "-CAM_START-":
-                try:
-                    cam_index = int(cam_vals.get("-CAM_INDEX-", "0"))
-                except Exception:
-                    cam_index = 0
-                cap = cv2.VideoCapture(cam_index)
-                if not cap.isOpened():
-                    sg.popup("Unable to open camera. Try index 0,1,2…")
-                    cap.release()
-                    cap = None
-                else:
-                    camera_running = True
+# ---------- Camera QR ----------
+def camera_window():
+    cam_win = Toplevel(root)
+    cam_win.title("Camera QR Decoder")
 
-            if cam_event == "-CAM_COPY-":
-                txt = cam_vals.get("-CAM_DECODED-", "")
-                if txt.strip():
-                    sg.clipboard_set(txt)
-                    sg.popup("Copied to clipboard.", auto_close=True, auto_close_duration=1)
+    cam_img_label = Label(cam_win)
+    cam_img_label.pack()
 
-            if camera_running and cap:
-                ret, frame = cap.read()
-                if not ret:
-                    continue
-                detector = cv2.QRCodeDetector()
-                data, points, _ = detector.detectAndDecode(frame)
-                if data:
-                    cam_window["-CAM_DECODED-"].update(data)
-                    window["-DECODED-"].update(data)
-                    window["-TEXT-"].update(data)
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                img_pil = Image.fromarray(frame_rgb)
-                img_pil.thumbnail((800, 600))
-                cam_window["-CAM_IMG-"].update(data=pil_to_png_bytes(img_pil))
+    cam_decoded_var = StringVar()
+    Label(cam_win, text="Decoded:").pack()
+    cam_decoded_entry = Entry(cam_win, textvariable=cam_decoded_var, width=50)
+    cam_decoded_entry.pack()
 
+    cam_index_var = StringVar(value="0")
+    Label(cam_win, text="Camera index:").pack()
+    cam_index_entry = Entry(cam_win, textvariable=cam_index_var, width=6)
+    cam_index_entry.pack()
+    
+    def start_camera():
+        global cam_running, cap
+        index = int(cam_index_var.get() or "0")
+        cap = cv2.VideoCapture(index)
+        if not cap.isOpened():
+            messagebox.showerror("Error", "Unable to open camera. Try index 0,1,2…")
+            return
+        cam_running = True
+        threading.Thread(target=cam_loop, daemon=True).start()
+    
+    def cam_loop():
+        global cam_running, cap
+        detector = cv2.QRCodeDetector()
+        while cam_running and cap:
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            data, points, _ = detector.detectAndDecode(frame)
+            if data:
+                cam_decoded_var.set(data)
+                decoded_text.delete("1.0", END)
+                decoded_text.insert(END, data)
+                text_input.delete("1.0", END)
+                text_input.insert(END, data)
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            img_pil = Image.fromarray(frame_rgb)
+            img_pil.thumbnail((800, 600))
+            img_preview = ImageTk.PhotoImage(img_pil)
+            cam_img_label.configure(image=img_preview)
+            cam_img_label.image = img_preview
+
+    def stop_camera():
+        global cam_running, cap
+        cam_running = False
         if cap:
             cap.release()
-        cam_window.close()
+            cap = None
+        cam_win.destroy()
 
-window.close()
+    Button(cam_win, text="Start", command=start_camera).pack(side=LEFT, padx=5)
+    Button(cam_win, text="Close", command=stop_camera).pack(side=LEFT, padx=5)
+    Button(cam_win, text="Copy", command=lambda: root.clipboard_append(cam_decoded_var.get())).pack(side=LEFT, padx=5)
+
+cam_btn = Button(frame_controls, text="Decode from Camera", command=camera_window)
+cam_btn.pack(pady=5)
+
+root.mainloop()
